@@ -182,6 +182,28 @@ function parseLikeRequest(session, text) {
 
 const running = new Set()
 
+/** 从各种 NTQQ 实现可能返回的结构里挖出「谁赞了我」的名单与统计 */
+function parseLikeData(data) {
+  const root = data?.data ?? data
+  const pick = (...values) => values.find((value) => Array.isArray(value) && value.length) ?? []
+  const favorite = root?.favoriteInfo ?? root?.favorite_info ?? root?.data?.favoriteInfo ?? {}
+  const infos = pick(
+    root,
+    root?.userInfos,
+    root?.user_infos,
+    root?.favoriteInfo?.userInfos,
+    root?.favoriteInfo?.user_infos,
+    root?.favorite_info?.userInfos,
+    root?.favorite_info?.user_infos,
+    root?.list,
+    root?.users,
+    root?.likeList,
+    root?.like_list,
+    root?.favoriteUserInfos,
+  )
+  return { favorite, infos }
+}
+
 /** 每天为订阅用户自动点赞一次，同一天只执行一遍 */
 async function tickAutoLike(ctx, store, config, bot, nt) {
   if (!config.autoLike) return
@@ -370,15 +392,31 @@ export async function apply(ctx, rawConfig) {
       if (!config.whoLikedBot) return h.text('谁赞了bot 功能已在 WebUI 关闭')
 
       try {
-        const data = await nt.getProfileLike()
-        // 兼容不同 NTQQ 实现：userInfos 可能在 data 顶层，也可能在 favoriteInfo 内
-        const payload = data?.data ?? data ?? {}
-        const favorite = payload.favoriteInfo ?? payload.favorite_info ?? {}
-        const rawInfos = payload.userInfos ?? payload.user_infos ?? favorite.userInfos ?? favorite.user_infos
-        const infos = Array.isArray(rawInfos) ? rawInfos : []
+        // 不同 NTQQ 实现的返回结构差异较大，且「谁赞了我」可能落在不同动作上：
+        // getProfileLike / getProfileLikeMe 都试一遍，再统一解析
+        const sources = []
+        let parsed = { favorite: {}, infos: [] }
+        for (const action of ['getProfileLike', 'getProfileLikeMe']) {
+          if (typeof nt[action] !== 'function') continue
+          try {
+            const data = await nt[action]()
+            sources.push(data)
+            const next = parseLikeData(data)
+            if (next.infos.length || !parsed.infos.length) parsed = next
+          } catch (error) {
+            sources.push({ [action]: error instanceof Error ? error.message : String(error) })
+          }
+        }
 
-        const lines = infos
+        const seen = new Set()
+        const lines = parsed.infos
           .filter((user) => user && (user.nick || user.nickname || user.uid || user.user_id))
+          .filter((user) => {
+            const key = String(user.uid ?? user.user_id ?? user.nick ?? user.nickname)
+            if (seen.has(key)) return false
+            seen.add(key)
+            return true
+          })
           .map((user) => {
             const nick = user.nick || user.nickname || String(user.uid ?? user.user_id ?? '未知用户')
             const count = Number(user.count ?? user.times ?? user.favoriteCount ?? user.favorite_count ?? 0) || 0
@@ -386,9 +424,17 @@ export async function apply(ctx, rawConfig) {
             return count > 1 ? `【${nick}】赞了我 ${count} 次${mutual}` : `【${nick}】赞了我${mutual}`
           })
 
-        if (!lines.length) return h.text('暂无有效的点赞信息')
-        const total = Number(favorite.total_count ?? favorite.totalCount ?? lines.length) || lines.length
-        return h.text(`共 ${total} 人赞过我：\n${lines.join('\n')}`)
+        const favorite = parsed.favorite
+        const total = Number(
+          favorite.total_count ?? favorite.totalCount ?? favorite.today_count ?? favorite.todayCount ?? 0,
+        ) || 0
+        if (!lines.length) {
+          if (total > 0) return h.text(`共 ${total} 人赞过我，但 QQ 没有返回具体名单`)
+          const dump = JSON.stringify(sources).slice(0, 320)
+          return h.text(`暂无有效的点赞信息\n原始返回：${dump}`)
+        }
+        const head = total || lines.length
+        return h.text(`共 ${head} 人赞过我：\n${lines.join('\n')}`)
       } catch (error) {
         return h.text(`获取点赞记录失败：${error instanceof Error ? error.message : String(error)}`)
       }
