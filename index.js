@@ -221,67 +221,65 @@ export async function apply(ctx, rawConfig) {
     config = normalizeConfig(next)
   })
 
-  // 「赞我」「赞@」「赞+QQ号」不带命令前缀，走消息中间件
-  ctx.on('bot/message', async (session, next) => {
-    if (session.platform !== 'ntqq') return next()
-    const text = (session.stripped?.content ?? '').trim()
-
-    // 管理员封禁：点赞 ban / 点赞 unban，支持 @ 与 QQ 号批量
+  /** 管理员封禁 / 解封：点赞 ban / 点赞 unban，支持 @ 与 QQ 号批量；未命中返回 false */
+  async function handleModeration(session, text) {
     const moderation = parseModeration(session, text)
-    if (moderation) {
-      const nt = ntqqOf(session.bot)
-      if (!nt) return next()
-      if (!isAdmin(ctx, session)) {
-        await session.send(h.text('该操作仅限机器人主人使用'))
-        return
-      }
-      if (!moderation.targets.length) {
-        await session.send(h.text('用法：点赞 ban @某人 或 点赞 ban QQ号，可一次多个'))
-        return
-      }
-
-      const record = store.get(session.bot.sid)
-      const bans = new Set(record.bans)
-      for (const id of moderation.targets) {
-        if (moderation.action === 'ban') bans.add(id)
-        else bans.delete(id)
-      }
-      store.patch(session.bot.sid, { bans: [...bans] })
-      await store.save()
-      const verb = moderation.action === 'ban' ? '已禁止使用点赞功能' : '已解除点赞封禁'
-      await session.send(h.text(`${verb}：${moderation.targets.join('、')}`))
-      return
+    if (!moderation) return false
+    const nt = ntqqOf(session.bot)
+    if (!nt) return false
+    if (!isAdmin(ctx, session)) {
+      await session.send(h.text('该操作仅限机器人主人使用'))
+      return true
+    }
+    if (!moderation.targets.length) {
+      await session.send(h.text('用法：点赞 ban @某人 或 点赞 ban QQ号，可一次多个'))
+      return true
     }
 
-    if (!text.startsWith('赞')) return next()
+    const record = store.get(session.bot.sid)
+    const bans = new Set(record.bans)
+    for (const id of moderation.targets) {
+      if (moderation.action === 'ban') bans.add(id)
+      else bans.delete(id)
+    }
+    store.patch(session.bot.sid, { bans: [...bans] })
+    await store.save()
+    const verb = moderation.action === 'ban' ? '已禁止使用点赞功能' : '已解除点赞封禁'
+    await session.send(h.text(`${verb}：${moderation.targets.join('、')}`))
+    return true
+  }
+
+  /** 「赞我 / 赞@ / 赞QQ号」主体，消息中间件与「赞我」命令共用；未命中返回 false */
+  async function handleLike(session, text) {
+    if (!text.startsWith('赞')) return false
 
     const nt = ntqqOf(session.bot)
-    if (!nt) return next()
-    if (!groupAllowed(session, config)) return next()
+    if (!nt) return false
+    if (!groupAllowed(session, config)) return false
 
     const request = parseLikeRequest(session, text)
-    if (!request || !config[request.feature]) return next()
+    if (!request || !config[request.feature]) return false
 
     // Harness 模式：不直接点赞，把消息交给 Harness，由 AI 自行决定是否调用 like_qq_profile
-    if (config.harnessMode && config.harnessTool && harnessReady.value) return next()
+    if (config.harnessMode && config.harnessTool && harnessReady.value) return false
 
     // 防刷：同一用户短时间内重复触发时不再点赞
     const key = `${session.bot.sid}:${session.userId ?? session.channelId}`
     const wait = cooldown.remaining(key, config.cooldownSeconds)
     if (wait > 0) {
       await session.send(h.text(`点赞冷却中，请 ${Math.ceil(wait / 1000)} 秒后再试`))
-      return
+      return true
     }
     cooldown.touch(key)
 
     const record = store.get(session.bot.sid)
-    if (isBanned(session.userId, config, record)) return
+    if (isBanned(session.userId, config, record)) return true
 
     const targets = request.targets
       .map(String)
       .filter((id) => !isBanned(id, config, record))
       .slice(0, config.maxTargets)
-    if (!targets.length) return
+    if (!targets.length) return true
 
     const results = await likeMany(nt, targets, config, quotaOf(record, targets))
     if (applyCounts(store, session.bot.sid, results)) await store.save()
@@ -292,6 +290,37 @@ export async function apply(ctx, rawConfig) {
     if (reply) await session.send(h.text(reply))
 
     void tickAutoLike(ctx, store, config, session.bot, nt)
+    return true
+  }
+
+  // 「赞我」「赞@」「赞+QQ号」「点赞 ban」不带命令前缀，走消息中间件
+  ctx.on('bot/message', async (session, next) => {
+    if (session.platform !== 'ntqq') return next()
+    const text = (session.stripped?.content ?? '').trim()
+    if (await handleModeration(session, text)) return
+    if (await handleLike(session, text)) return
+    return next()
+  })
+
+  // 命令面板可见：赞我（正文「赞我」仍由上面的中间件处理，不会重复触发）
+  ctx.command('赞我', '给发送者点名片赞').action(async ({ session }) => {
+    if (!ntqqOf(session.bot)) return h.text(NTQQ_ONLY)
+    if (!config.likeMe) return h.text('「赞我」功能已在 WebUI 关闭')
+    if (config.harnessMode && config.harnessTool && harnessReady.value) {
+      return h.text('Harness 模式已开启，是否点赞由 AI 自行决定')
+    }
+    if (!(await handleLike(session, '赞我'))) return h.text('暂时无法点赞，请稍后再试')
+  })
+
+  // 命令面板可见：点赞管理（点赞 ban @某人 / 点赞 unban QQ号）
+  ctx.command('点赞', '点赞管理：点赞 ban @某人 / 点赞 unban QQ号').action(async ({ session }) => {
+    if (!ntqqOf(session.bot)) return h.text(NTQQ_ONLY)
+    const raw = String(session.content ?? session.stripped?.content ?? '')
+      .trim()
+      .replace(/^[/!#～~]\s*/, '')
+    const text = /^点赞/.test(raw) ? raw : `点赞 ${raw}`
+    if (await handleModeration(session, text)) return
+    return h.text('用法：点赞 ban @某人 或 点赞 ban QQ号，可一次多个')
   })
 
   ctx.command('订阅点赞', '订阅每日自动点赞').action(async ({ session }) => {
@@ -342,11 +371,24 @@ export async function apply(ctx, rawConfig) {
 
       try {
         const data = await nt.getProfileLike()
-        const infos = data?.favoriteInfo?.userInfos ?? []
+        // 兼容不同 NTQQ 实现：userInfos 可能在 data 顶层，也可能在 favoriteInfo 内
+        const payload = data?.data ?? data ?? {}
+        const favorite = payload.favoriteInfo ?? payload.favorite_info ?? {}
+        const rawInfos = payload.userInfos ?? payload.user_infos ?? favorite.userInfos ?? favorite.user_infos
+        const infos = Array.isArray(rawInfos) ? rawInfos : []
+
         const lines = infos
-          .filter((user) => user?.nick && Number(user.count) > 0)
-          .map((user) => `【${user.nick}】赞了我${user.count}次`)
-        return h.text(lines.length ? lines.join('\n') : '暂无有效的点赞信息')
+          .filter((user) => user && (user.nick || user.nickname || user.uid || user.user_id))
+          .map((user) => {
+            const nick = user.nick || user.nickname || String(user.uid ?? user.user_id ?? '未知用户')
+            const count = Number(user.count ?? user.times ?? user.favoriteCount ?? user.favorite_count ?? 0) || 0
+            const mutual = user.isMutual || user.is_mutual ? '（互赞）' : ''
+            return count > 1 ? `【${nick}】赞了我 ${count} 次${mutual}` : `【${nick}】赞了我${mutual}`
+          })
+
+        if (!lines.length) return h.text('暂无有效的点赞信息')
+        const total = Number(favorite.total_count ?? favorite.totalCount ?? lines.length) || lines.length
+        return h.text(`共 ${total} 人赞过我：\n${lines.join('\n')}`)
       } catch (error) {
         return h.text(`获取点赞记录失败：${error instanceof Error ? error.message : String(error)}`)
       }
