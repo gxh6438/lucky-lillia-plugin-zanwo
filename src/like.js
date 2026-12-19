@@ -70,16 +70,16 @@ async function nicknameOf(nt, id) {
   }
 }
 
-/** 给单个 QQ 号点赞，返回本次结果与回复文案 */
-export async function likeOne(nt, id, config) {
+/** 给单个 QQ 号点赞，最多点 limit 个，返回本次结果与回复文案 */
+export async function likeOne(nt, id, config, limit) {
   const username = await nicknameOf(nt, id)
   const step = clamp(Math.round(config.batchSize) || 10, 1, 10)
-  const limit = clamp(Math.round(config.maxLikes) || 50, 1, 50)
+  const cap = clamp(Math.round(Number(limit)) || 0, 0, 50)
 
   let total = 0
   let reason = ''
-  while (total < limit) {
-    const times = Math.min(step, limit - total)
+  while (total < cap) {
+    const times = Math.min(step, cap - total)
     try {
       // 复用宿主 NTQQ 原生能力根上的 OneBot 兼容动作 send_like
       await nt.sendLike({ user_id: userIdOf(id), times })
@@ -104,11 +104,28 @@ export async function likeOne(nt, id, config) {
   return { id, total, reply }
 }
 
-/** 依次给多个 QQ 号点赞 */
-export async function likeMany(nt, targets, config) {
+/**
+ * 依次给多个 QQ 号点赞。
+ * quota 记录每个目标今天已点的个数，本次最多补到 config.maxLikes，
+ * 单次只点 config.onceLimit 个，未点满的额度留到下一次请求。
+ */
+export async function likeMany(nt, targets, config, quota = new Map()) {
+  const once = clamp(Math.round(config.onceLimit) || 20, 1, 50)
   const results = []
-  for (const id of targets) {
-    results.push(await likeOne(nt, id, config))
+  for (const raw of targets) {
+    const id = String(raw)
+    const used = Math.max(0, Math.round(Number(quota.get(id)) || 0))
+    const remaining = Math.max(0, clamp(Math.round(config.maxLikes) || 50, 1, 50) - used)
+    const limit = Math.min(remaining, once)
+
+    if (limit <= 0) {
+      const username = await nicknameOf(nt, id)
+      results.push({ id, total: 0, used, reply: fill(pick(LIMIT_RESPONSES), username, used) })
+      continue
+    }
+
+    const result = await likeOne(nt, id, config, limit)
+    results.push({ ...result, used: used + result.total })
   }
   return results
 }

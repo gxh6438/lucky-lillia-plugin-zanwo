@@ -1,5 +1,6 @@
 import { Schema, internalOf } from '@luckylillia-dev/plugin-sdk'
 import { likeMany } from './like.js'
+import { applyCounts, usedToday } from './quota.js'
 
 export const TOOL_NAME = 'like_qq_profile'
 
@@ -24,6 +25,12 @@ function ntqqOfChat(ctx, chat) {
   return { bot, nt }
 }
 
+function bannedIn(config, record, id) {
+  if (!id) return false
+  const list = new Set([...(config.banList ?? []).map(String), ...(record?.bans ?? []).map(String)])
+  return list.has(String(id))
+}
+
 function resolveTarget(raw, config, session) {
   const value = String(raw ?? 'self').trim()
   const normalized = value.toLowerCase()
@@ -43,7 +50,7 @@ function resolveTarget(raw, config, session) {
  * 向 Harness 注册 `like_qq_profile` 工具。Harness 未安装时不注册也不报错，
  * 由上层把「Harness 模式」回退为插件自己点赞。
  */
-export function registerHarnessTool(ctx, getConfig, isReady, cooldown) {
+export function registerHarnessTool(ctx, getConfig, isReady, cooldown, store) {
   ctx.inject(['tools'], (scope) => {
     const tools = scope.get('tools')
     if (!tools || typeof tools.register !== 'function') return
@@ -63,10 +70,10 @@ export function registerHarnessTool(ctx, getConfig, isReady, cooldown) {
     scope.effect(() => {
       const dispose = tools.register({
         name: TOOL_NAME,
-        description: '给 QQ 名片点赞（每人对同一人每天上限约 50 个）。target 填 self / 我 表示当前发言人，或直接填 QQ 号；不确定是否该点赞时可以不调用。仅在机器人是 NTQQ 账号时可用，受插件设置的频率限制。',
+        description: '给 QQ 名片点赞（每人每天上限约 50 个）。target 填 self / 我 表示当前发言人，或直接填 QQ 号；times 可以自由指定本次想点多少个，实际受该用户今日剩余额度限制。不确定是否该点赞时可以不调用。仅在机器人是 NTQQ 账号时可用，受插件设置的频率与封禁限制。',
         parameters: Schema.object({
           target: Schema.string().default('self').description('点赞目标：self / 我 表示当前发言人，或直接的 QQ 号'),
-          times: Schema.natural().min(1).max(50).description('本次最多点多少个赞（省略则使用插件设置的默认上限）'),
+          times: Schema.natural().min(1).max(50).description('本次想点多少个赞，可自由指定；省略则用「每次点赞个数」，实际不会超过今日剩余额度'),
         }),
         readonly: false,
         // 固定按 ask 注册，是否真正需要主人确认由 needsApproval 在调用时读取最新配置决定，
@@ -84,19 +91,31 @@ export function registerHarnessTool(ctx, getConfig, isReady, cooldown) {
           const account = ntqqOfChat(ctx, call.session?.chat)
           if (!account) return FAIL('当前会话不是已登录的 NTQQ 账号，无法点赞（需要 NTQQ 协议插件已安装并登录）')
 
+          const record = store.get(account.bot.sid)
+          if (bannedIn(cfg, record, call.session?.userId)) return FAIL('你已被管理员禁止使用点赞功能')
+          if (bannedIn(cfg, record, resolved.id)) return FAIL('该用户已被管理员禁止点赞')
+
           const key = `${account.bot.sid}:${call.session?.userId ?? call.session?.channelId}`
           const wait = cooldown.remaining(key, cfg.cooldownSeconds)
           if (wait > 0) return FAIL(`点赞冷却中，请 ${Math.ceil(wait / 1000)} 秒后再试`)
           cooldown.touch(key)
 
-          const limit = Number.isFinite(times)
-            ? Math.min(cfg.maxLikes, Math.max(1, Math.floor(times)))
-            : cfg.maxLikes
-          call.progress?.(`正在给 ${resolved.id} 点赞…`)
+          const used = usedToday(record, resolved.id)
+          const remaining = Math.max(0, cfg.maxLikes - used)
+          if (remaining <= 0) return FAIL(`该用户今天的点赞已达上限（${cfg.maxLikes} 个）`)
 
-          const results = await likeMany(account.nt, [resolved.id], { ...cfg, maxLikes: limit })
+          const want = Number.isFinite(times)
+            ? Math.min(remaining, Math.max(1, Math.floor(times)))
+            : Math.min(remaining, cfg.onceLimit)
+
+          call.progress?.(`正在给 ${resolved.id} 点赞 ${want} 个…`)
+
+          const results = await likeMany(account.nt, [resolved.id], { ...cfg, onceLimit: want }, new Map([[resolved.id, used]]))
+          if (applyCounts(store, account.bot.sid, results)) await store.save()
+
           const content = results.map((item) => item.reply).join('\n') || `已给 ${resolved.id} 点赞`
-          return { content, details: { target: resolved.id, total: results[0]?.total ?? 0 } }
+          const left = Math.max(0, cfg.maxLikes - (results[0]?.used ?? used))
+          return { content: `${content}（今日剩余 ${left} 个）`, details: { target: resolved.id, total: results[0]?.total ?? 0, left } }
         },
       })
       isReady.value = true

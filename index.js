@@ -3,6 +3,7 @@ import { likeMany } from './src/like.js'
 import { registerHarnessTool } from './src/harness.js'
 import { ZanwoStore } from './src/store.js'
 import { createCooldown } from './src/cooldown.js'
+import { applyCounts, quotaOf, todayKey } from './src/quota.js'
 
 export const name = 'zanwo'
 export const inject = ['bots', 'commands']
@@ -21,10 +22,12 @@ const DEFAULTS = {
   toolAllowQq: false,
   toolPolicy: 'ask',
   whiteListGroups: [],
-  maxLikes: 10,
+  maxLikes: 50,
+  onceLimit: 20,
   maxTargets: 1,
   cooldownSeconds: 60,
   batchSize: 10,
+  banList: [],
 }
 
 const NTQQ_ONLY = '该功能仅支持已登录的 NTQQ 账号（需先安装 NTQQ 协议插件）'
@@ -52,10 +55,14 @@ export const Config = Schema.object({
   whiteListGroups: Schema.array(Schema.string())
     .default(DEFAULTS.whiteListGroups)
     .description('群聊白名单（QQ 群号），留空表示所有群聊可用，私聊不受限制'),
-  maxLikes: Schema.natural().min(1).max(50).default(DEFAULTS.maxLikes).description('每次给同一个人的点赞上限（QQ 名片赞上限为 50）'),
+  maxLikes: Schema.natural().min(1).max(50).default(DEFAULTS.maxLikes).description('单用户每日点赞上限：同一 QQ 号每天累计，达到后当天不再点赞（QQ 名片赞上限为 50）'),
+  onceLimit: Schema.natural().min(1).max(50).default(DEFAULTS.onceLimit).description('每次点赞个数：每次「赞我 / 赞@ / 赞QQ号」最多点多少个，未达每日上限时下次请求继续累计'),
   maxTargets: Schema.natural().min(1).max(5).default(DEFAULTS.maxTargets).description('单条消息最多点赞的目标数量，超出部分忽略（防止批量刷赞）'),
   cooldownSeconds: Schema.natural().min(0).max(3600).default(DEFAULTS.cooldownSeconds).description('同一用户两次点赞之间的最短间隔（秒），0 表示不限制'),
   batchSize: Schema.natural().min(1).max(10).default(DEFAULTS.batchSize).description('单次点赞请求的数量（QQ 建议 10）'),
+  banList: Schema.array(Schema.string())
+    .default(DEFAULTS.banList)
+    .description('禁止使用点赞功能的 QQ 号列表，每项一个号码；也可在 QQ 内由管理员发送「点赞 ban @某人 / 点赞 ban QQ号」动态封禁'),
 })
 
 function normalizeConfig(raw) {
@@ -84,9 +91,13 @@ function normalizeConfig(raw) {
       ? source.whiteListGroups.map((value) => String(value).trim()).filter(Boolean)
       : [],
     maxLikes: int('maxLikes', 1, 50),
+    onceLimit: int('onceLimit', 1, 50),
     maxTargets: int('maxTargets', 1, 5),
     cooldownSeconds: int('cooldownSeconds', 0, 3600),
     batchSize: int('batchSize', 1, 10),
+    banList: Array.isArray(source.banList)
+      ? source.banList.map((value) => String(value).trim()).filter((value) => /^\d{5,12}$/.test(value))
+      : [],
   }
 }
 
@@ -104,6 +115,38 @@ function groupAllowed(session, config) {
   if (!config.whiteListGroups.length) return true
   if (!session.guildId) return true
   return config.whiteListGroups.includes(String(session.guildId))
+}
+
+/** 配置里的静态封禁名单 + 运行期封禁名单（state.json） */
+function bannedSet(config, record) {
+  return new Set([...(config.banList ?? []).map(String), ...(record?.bans ?? []).map(String)])
+}
+
+function isBanned(id, config, record) {
+  return !!id && bannedSet(config, record).has(String(id))
+}
+
+/** 管理员判断：优先用 commands 服务的 isOwner，其次读它的 owners 配置 */
+function isAdmin(ctx, session) {
+  const userId = session?.userId ? String(session.userId) : ''
+  if (!userId) return false
+  const commands = ctx.get('commands')
+  if (typeof commands?.isOwner === 'function') return !!commands.isOwner({ platform: session.platform, userId })
+  const owners = commands?.settings?.current?.owners
+  if (!Array.isArray(owners)) return false
+  return owners.some((owner) => owner === userId || owner === `${session.platform}:${userId}`)
+}
+
+/** 解析「点赞 ban @某人 / 点赞 ban QQ号」（unban 同构），未命中返回 null */
+function parseModeration(session, text) {
+  const plain = text.replace(/<at\b[^>]*?\/?>/g, '').trim()
+  const matched = /^(?:点赞|赞)\s*(ban|unban)\b([\s\S]*)$/i.exec(plain)
+  if (!matched) return null
+  const ids = [...atTargets(session)]
+  for (const part of matched[2].split(/[,\s，、]+/)) {
+    if (/^\d{5,12}$/.test(part)) ids.push(part)
+  }
+  return { action: matched[1].toLowerCase(), targets: [...new Set(ids)] }
 }
 
 function atTargets(session) {
@@ -137,13 +180,6 @@ function parseLikeRequest(session, text) {
   return null
 }
 
-function todayKey() {
-  const now = new Date()
-  const month = String(now.getMonth() + 1).padStart(2, '0')
-  const day = String(now.getDate()).padStart(2, '0')
-  return `${now.getFullYear()}-${month}-${day}`
-}
-
 const running = new Set()
 
 /** 每天为订阅用户自动点赞一次，同一天只执行一遍 */
@@ -158,7 +194,10 @@ async function tickAutoLike(ctx, store, config, bot, nt) {
   try {
     store.patch(bot.sid, { lastDate: today })
     await store.save()
-    await likeMany(nt, record.subscribers, config)
+    const targets = record.subscribers.filter((id) => !isBanned(id, config, record))
+    if (!targets.length) return
+    const results = await likeMany(nt, targets, config, quotaOf(record, targets, today))
+    if (applyCounts(store, bot.sid, results, today)) await store.save()
   } catch (error) {
     ctx.logger('zanwo').warn(`自动点赞失败：${error instanceof Error ? error.message : String(error)}`)
   } finally {
@@ -175,7 +214,7 @@ export async function apply(ctx, rawConfig) {
   // Harness 可选：未安装时 harnessReady 保持 false，「Harness 模式」自动回退为直接点赞
   const harnessReady = { value: false }
   const cooldown = createCooldown()
-  registerHarnessTool(ctx, () => config, harnessReady, cooldown)
+  registerHarnessTool(ctx, () => config, harnessReady, cooldown, store)
 
   // 兼容宿主热更新配置（未整插件重载时）
   ctx.on('internal/update', (next) => {
@@ -186,6 +225,34 @@ export async function apply(ctx, rawConfig) {
   ctx.on('bot/message', async (session, next) => {
     if (session.platform !== 'ntqq') return next()
     const text = (session.stripped?.content ?? '').trim()
+
+    // 管理员封禁：点赞 ban / 点赞 unban，支持 @ 与 QQ 号批量
+    const moderation = parseModeration(session, text)
+    if (moderation) {
+      const nt = ntqqOf(session.bot)
+      if (!nt) return next()
+      if (!isAdmin(ctx, session)) {
+        await session.send(h.text('该操作仅限机器人主人使用'))
+        return
+      }
+      if (!moderation.targets.length) {
+        await session.send(h.text('用法：点赞 ban @某人 或 点赞 ban QQ号，可一次多个'))
+        return
+      }
+
+      const record = store.get(session.bot.sid)
+      const bans = new Set(record.bans)
+      for (const id of moderation.targets) {
+        if (moderation.action === 'ban') bans.add(id)
+        else bans.delete(id)
+      }
+      store.patch(session.bot.sid, { bans: [...bans] })
+      await store.save()
+      const verb = moderation.action === 'ban' ? '已禁止使用点赞功能' : '已解除点赞封禁'
+      await session.send(h.text(`${verb}：${moderation.targets.join('、')}`))
+      return
+    }
+
     if (!text.startsWith('赞')) return next()
 
     const nt = ntqqOf(session.bot)
@@ -207,8 +274,18 @@ export async function apply(ctx, rawConfig) {
     }
     cooldown.touch(key)
 
-    const targets = request.targets.slice(0, config.maxTargets)
-    const results = await likeMany(nt, targets, config)
+    const record = store.get(session.bot.sid)
+    if (isBanned(session.userId, config, record)) return
+
+    const targets = request.targets
+      .map(String)
+      .filter((id) => !isBanned(id, config, record))
+      .slice(0, config.maxTargets)
+    if (!targets.length) return
+
+    const results = await likeMany(nt, targets, config, quotaOf(record, targets))
+    if (applyCounts(store, session.bot.sid, results)) await store.save()
+
     const lines = results.map((item) => item.reply)
     if (request.targets.length > targets.length) lines.push(`单次最多点赞 ${config.maxTargets} 个对象，其余已忽略`)
     const reply = lines.join('\n').trim()
@@ -223,6 +300,7 @@ export async function apply(ctx, rawConfig) {
     if (!session.userId) return
 
     const userId = String(session.userId)
+    if (isBanned(userId, config, store.get(session.bot.sid))) return h.text('你已被管理员禁止使用点赞功能')
     const record = store.get(session.bot.sid)
     if (record.subscribers.includes(userId)) return h.text('你已经订阅点赞了哦~')
 

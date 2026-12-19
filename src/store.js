@@ -31,6 +31,8 @@ export class ZanwoStore {
     return {
       subscribers: Array.isArray(record?.subscribers) ? record.subscribers.map(String) : [],
       lastDate: typeof record?.lastDate === 'string' ? record.lastDate : '',
+      likes: record?.likes && typeof record.likes === 'object' ? record.likes : {},
+      bans: Array.isArray(record?.bans) ? record.bans.map(String) : [],
     }
   }
 
