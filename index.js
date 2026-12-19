@@ -2,6 +2,7 @@ import { h, Schema, internalOf } from '@luckylillia-dev/plugin-sdk'
 import { likeMany } from './src/like.js'
 import { registerHarnessTool } from './src/harness.js'
 import { ZanwoStore } from './src/store.js'
+import { createCooldown } from './src/cooldown.js'
 
 export const name = 'zanwo'
 export const inject = ['bots', 'commands']
@@ -13,14 +14,16 @@ const DEFAULTS = {
   subscribe: true,
   subscribeList: true,
   whoLikedBot: true,
-  autoLike: true,
+  autoLike: false,
   harnessMode: false,
   harnessTool: true,
   toolAllowSelf: true,
   toolAllowQq: false,
   toolPolicy: 'ask',
   whiteListGroups: [],
-  maxLikes: 50,
+  maxLikes: 10,
+  maxTargets: 1,
+  cooldownSeconds: 60,
   batchSize: 10,
 }
 
@@ -29,11 +32,11 @@ const NTQQ_ONLY = '该功能仅支持已登录的 NTQQ 账号（需先安装 NTQ
 export const Config = Schema.object({
   likeMe: Schema.boolean().default(DEFAULTS.likeMe).description('「赞我」：回复「赞我」给发送者名片点赞'),
   likeAt: Schema.boolean().default(DEFAULTS.likeAt).description('「赞@」：发送「赞@某人」给被 @ 的人点赞，支持同时 @ 多人'),
-  likeQq: Schema.boolean().default(DEFAULTS.likeQq).description('「赞+QQ号」：发送「赞123456789」给指定 QQ 号点赞，可用逗号分隔多个'),
-  subscribe: Schema.boolean().default(DEFAULTS.subscribe).description('订阅点赞：允许 /订阅点赞 与 /取消订阅点赞'),
+  likeQq: Schema.boolean().default(DEFAULTS.likeQq).description('「赞+QQ号」：发送「赞123456789」给指定 QQ 号点赞，可用逗号分隔多个（受「单条最多目标数」限制）'),
+  subscribe: Schema.boolean().default(DEFAULTS.subscribe).description('订阅点赞：允许 /订阅点赞 与 /取消订阅点赞（仅登记名单，是否自动点赞由「每日自动点赞」开关决定）'),
   subscribeList: Schema.boolean().default(DEFAULTS.subscribeList).description('订阅列表：允许 /订阅点赞列表 查看已订阅用户'),
   whoLikedBot: Schema.boolean().default(DEFAULTS.whoLikedBot).description('谁赞了bot：允许 /谁赞了bot 查看点赞记录（仅管理员）'),
-  autoLike: Schema.boolean().default(DEFAULTS.autoLike).description('每日自动点赞：每次点赞后检查日期，为订阅用户自动点赞一次'),
+  autoLike: Schema.boolean().default(DEFAULTS.autoLike).description('每日自动点赞：每次点赞后按日期为订阅用户补赞一次（默认关闭，开启即视为主人授权对订阅名单自动点赞）'),
   harnessMode: Schema.boolean()
     .default(DEFAULTS.harnessMode)
     .description('Harness 模式：「赞我 / 赞@ / 赞QQ号」不再直接点赞，而是交给 Harness 由 AI 自主决定是否点赞（需安装 Harness）'),
@@ -50,6 +53,8 @@ export const Config = Schema.object({
     .default(DEFAULTS.whiteListGroups)
     .description('群聊白名单（QQ 群号），留空表示所有群聊可用，私聊不受限制'),
   maxLikes: Schema.natural().min(1).max(50).default(DEFAULTS.maxLikes).description('每次给同一个人的点赞上限（QQ 名片赞上限为 50）'),
+  maxTargets: Schema.natural().min(1).max(5).default(DEFAULTS.maxTargets).description('单条消息最多点赞的目标数量，超出部分忽略（防止批量刷赞）'),
+  cooldownSeconds: Schema.natural().min(0).max(3600).default(DEFAULTS.cooldownSeconds).description('同一用户两次点赞之间的最短间隔（秒），0 表示不限制'),
   batchSize: Schema.natural().min(1).max(10).default(DEFAULTS.batchSize).description('单次点赞请求的数量（QQ 建议 10）'),
 })
 
@@ -79,6 +84,8 @@ function normalizeConfig(raw) {
       ? source.whiteListGroups.map((value) => String(value).trim()).filter(Boolean)
       : [],
     maxLikes: int('maxLikes', 1, 50),
+    maxTargets: int('maxTargets', 1, 5),
+    cooldownSeconds: int('cooldownSeconds', 0, 3600),
     batchSize: int('batchSize', 1, 10),
   }
 }
@@ -167,7 +174,8 @@ export async function apply(ctx, rawConfig) {
 
   // Harness 可选：未安装时 harnessReady 保持 false，「Harness 模式」自动回退为直接点赞
   const harnessReady = { value: false }
-  registerHarnessTool(ctx, () => config, harnessReady)
+  const cooldown = createCooldown()
+  registerHarnessTool(ctx, () => config, harnessReady, cooldown)
 
   // 兼容宿主热更新配置（未整插件重载时）
   ctx.on('internal/update', (next) => {
@@ -190,8 +198,20 @@ export async function apply(ctx, rawConfig) {
     // Harness 模式：不直接点赞，把消息交给 Harness，由 AI 自行决定是否调用 like_qq_profile
     if (config.harnessMode && config.harnessTool && harnessReady.value) return next()
 
-    const results = await likeMany(nt, request.targets, config)
-    const reply = results.map((item) => item.reply).join('\n').trim()
+    // 防刷：同一用户短时间内重复触发时不再点赞
+    const key = `${session.bot.sid}:${session.userId ?? session.channelId}`
+    const wait = cooldown.remaining(key, config.cooldownSeconds)
+    if (wait > 0) {
+      await session.send(h.text(`点赞冷却中，请 ${Math.ceil(wait / 1000)} 秒后再试`))
+      return
+    }
+    cooldown.touch(key)
+
+    const targets = request.targets.slice(0, config.maxTargets)
+    const results = await likeMany(nt, targets, config)
+    const lines = results.map((item) => item.reply)
+    if (request.targets.length > targets.length) lines.push(`单次最多点赞 ${config.maxTargets} 个对象，其余已忽略`)
+    const reply = lines.join('\n').trim()
     if (reply) await session.send(h.text(reply))
 
     void tickAutoLike(ctx, store, config, session.bot, nt)

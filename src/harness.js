@@ -43,7 +43,7 @@ function resolveTarget(raw, config, session) {
  * 向 Harness 注册 `like_qq_profile` 工具。Harness 未安装时不注册也不报错，
  * 由上层把「Harness 模式」回退为插件自己点赞。
  */
-export function registerHarnessTool(ctx, getConfig, isReady) {
+export function registerHarnessTool(ctx, getConfig, isReady, cooldown) {
   ctx.inject(['tools'], (scope) => {
     const tools = scope.get('tools')
     if (!tools || typeof tools.register !== 'function') return
@@ -63,13 +63,18 @@ export function registerHarnessTool(ctx, getConfig, isReady) {
     scope.effect(() => {
       const dispose = tools.register({
         name: TOOL_NAME,
-        description: '给 QQ 名片点赞（每人对同一人每天上限约 50 个）。target 填 self / 我 表示当前发言人，或直接填 QQ 号；不确定是否该点赞时可以不调用。仅在机器人是 NTQQ 账号时可用。',
+        description: '给 QQ 名片点赞（每人对同一人每天上限约 50 个）。target 填 self / 我 表示当前发言人，或直接填 QQ 号；不确定是否该点赞时可以不调用。仅在机器人是 NTQQ 账号时可用，受插件设置的频率限制。',
         parameters: Schema.object({
           target: Schema.string().default('self').description('点赞目标：self / 我 表示当前发言人，或直接的 QQ 号'),
           times: Schema.natural().min(1).max(50).description('本次最多点多少个赞（省略则使用插件设置的默认上限）'),
         }),
         readonly: false,
-        policy: config.toolPolicy,
+        // 固定按 ask 注册，是否真正需要主人确认由 needsApproval 在调用时读取最新配置决定，
+        // 避免配置热更新后策略停留在注册时的快照。
+        policy: 'ask',
+        needsApproval() {
+          return getConfig().toolPolicy === 'ask'
+        },
         timeout: 60_000,
         async execute({ target, times }, call) {
           const cfg = getConfig()
@@ -78,6 +83,11 @@ export function registerHarnessTool(ctx, getConfig, isReady) {
 
           const account = ntqqOfChat(ctx, call.session?.chat)
           if (!account) return FAIL('当前会话不是已登录的 NTQQ 账号，无法点赞（需要 NTQQ 协议插件已安装并登录）')
+
+          const key = `${account.bot.sid}:${call.session?.userId ?? call.session?.channelId}`
+          const wait = cooldown.remaining(key, cfg.cooldownSeconds)
+          if (wait > 0) return FAIL(`点赞冷却中，请 ${Math.ceil(wait / 1000)} 秒后再试`)
+          cooldown.touch(key)
 
           const limit = Number.isFinite(times)
             ? Math.min(cfg.maxLikes, Math.max(1, Math.floor(times)))
